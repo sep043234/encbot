@@ -2,6 +2,8 @@ import ast
 import asyncio
 import contextlib
 import io
+import logging
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -18,6 +20,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
             "_ordered_tags", "_update_upload_panel", "on_media", "_finish_upload",
             "_prepare_queued_media_thumbnail", "_wait_for_pending_thumbnails",
             "_process_queued_media",
+            "_prepare_document_storyboard_preview",
         }
         nodes = [node for node in tree.body if isinstance(
             node, (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -30,9 +33,12 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
 
         self.ns = {
             "Message": object, "Any": object, "asyncio": asyncio,
+            "logging": logging, "__name__": "airport-caption-test",
             "MediaForwardTask": MediaForwardTask,
             "EmojiUtils": EmojiUtils,
             "blacklist_store": SimpleNamespace(is_blocked=AsyncMock(return_value=False)),
+            "storyboard_integration": SimpleNamespace(enqueue_video=Mock()),
+            "_telegram_call_with_retry": AsyncMock(), "BACKUP_MAN_REPLY_TIMEOUT_SECONDS": 30,
             "received_media_store": SimpleNamespace(
                 is_accepted=AsyncMock(return_value=False),
                 get_batch_ids=AsyncMock(return_value={}),
@@ -41,7 +47,7 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
             "PENDING_THUMBNAIL_TASKS": {},
             "USER_MEDIA_LOCKS": {}, "DEFAULT_TAG_CHOICES": [],
             "MAX_USER_PENDING": 10, "MAX_BATCH_MEDIA": 10, "MEDIA_QUEUE": asyncio.Queue(),
-            "bot": SimpleNamespace(edit_message_text=AsyncMock()),
+            "bot": SimpleNamespace(id=99, edit_message_text=AsyncMock()),
             "_upload_keyboard": lambda *, processing=False: {"processing": processing},
             "_extract_media_info": lambda message: ("video", str(message.message_id)),
             "_extract_media_unique_id": lambda message: str(message.message_id),
@@ -50,6 +56,8 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
             },
             "_extract_media_metadata": lambda message, file_type: {"duration": 10},
             "_prepare_thumbnail": AsyncMock(return_value=("phash", b"thumb")),
+            "_process_thumbnail": Mock(return_value=("cover-phash", b"cover-jpeg")),
+            "_preview_cache_set": Mock(), "PREVIEW_STYLE_ORIGINAL": "original",
             "_enqueue_media_forward": Mock(),
             "_notify_media_limit": AsyncMock(),
             "_build_token_and_encoded": lambda state: ("token", "encoded", {}),
@@ -83,6 +91,112 @@ class AirportCaptionTests(unittest.IsolatedAsyncioTestCase):
         state = await self.finish(message)
         self.assertEqual(state["batch_content"], "自动提取的内容介绍")
         self.assertFalse(state["editing_content"])
+
+    async def test_received_video_enters_queue_without_document_fallback(self):
+        message = self.message(None)
+        background = asyncio.get_running_loop().create_future()
+        self.ns["storyboard_integration"].enqueue_video.return_value = background
+        await self.upload(message)
+        self.ns["storyboard_integration"].enqueue_video.assert_not_called()
+        self.assertFalse(background.done())
+        self.assertEqual(self.ns["MEDIA_QUEUE"].qsize(), 1)
+        background.cancel()
+
+    async def test_document_without_thumbnail_generates_cover_in_background_for_publication(self):
+        message = self.message(None)
+        message.document = SimpleNamespace(thumbnail=None, mime_type='video/mp4', file_name='clip.mp4')
+        self.ns['_extract_media_info'] = lambda _: ('document', 'original-video')
+        self.ns['_extract_preview_info'] = lambda *args: {'thumb_file_id': '', 'preview_file_id': ''}
+        generated = asyncio.get_running_loop().create_future()
+        self.ns['storyboard_integration'].enqueue_video.return_value = generated
+        await self.upload(message)
+        queued, session = await self.ns['MEDIA_QUEUE'].get()
+        await self.ns['_process_queued_media'](queued, session)
+        await asyncio.sleep(0)
+        self.assertFalse(generated.done())
+        self.ns['_enqueue_media_forward'].assert_not_called()
+        self.ns['storyboard_integration'].enqueue_video.assert_called_once_with(
+            message, bot=self.ns['bot'], telegram_call=self.ns['_telegram_call_with_retry'],
+            file_unique_id='1', first_frame_only=True, receipt_timeout=30,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame.png'
+            path.write_bytes(b'local-frame')
+            generated.set_result(SimpleNamespace(
+                path=path, message=SimpleNamespace(photo=[SimpleNamespace(
+                    file_id='cover-id', file_unique_id='cover-uid')]),
+            ))
+            await self.ns['_wait_for_pending_thumbnails'](session['items'])
+        item = session['items'][0]
+        self.assertEqual(item['file_id'], 'original-video')
+        self.assertEqual(item['thumb_file_id'], 'cover-id')
+        self.assertEqual(item['preview_file_id'], 'cover-id')
+        self.assertEqual(item['thumb_file_unique_id'], 'cover-uid')
+        self.assertEqual(item['thumb_phash'], 'cover-phash')
+        self.ns['_process_thumbnail'].assert_called_once_with(b'local-frame')
+        self.ns['_prepare_thumbnail'].assert_not_awaited()
+        self.ns['_preview_cache_set'].assert_called_once_with(('cover-uid', 'original'), b'cover-jpeg')
+        self.assertEqual(self.ns['_enqueue_media_forward'].call_args.args[0].thumb_bytes, b'cover-jpeg')
+
+    async def test_failed_document_cover_still_forwards_original(self):
+        message = self.message(None)
+        message.document = SimpleNamespace(thumbnail=None, mime_type='video/mp4')
+        item = {'file_type': 'document', 'file_unique_id': 'uid', 'file_id': 'video-id'}
+        generated = asyncio.get_running_loop().create_future()
+        generated.set_exception(RuntimeError('generation failed'))
+        self.ns['storyboard_integration'].enqueue_video.return_value = generated
+        forward = self.ns['MediaForwardTask'](
+            from_chat_id=123, message_id=1, file_id='video-id', file_type='document', file_unique_id='uid',
+        )
+        await self.ns['_prepare_queued_media_thumbnail'](item, forward, '', message=message)
+        self.assertNotIn('preview_file_id', item)
+        self.assertIsNone(self.ns['_enqueue_media_forward'].call_args.args[0].thumb_bytes)
+
+    async def test_generated_cover_without_user_reply_is_uploaded_to_existing_userbot(self):
+        message = self.message(None)
+        message.document = SimpleNamespace(thumbnail=None, mime_type='video/mp4')
+        generated = asyncio.get_running_loop().create_future()
+        self.ns['storyboard_integration'].enqueue_video.return_value = generated
+        self.ns['storyboard_integration'].userbot = SimpleNamespace(user_id=10)
+        upload = AsyncMock(return_value=SimpleNamespace(photo=[SimpleNamespace(
+            file_id='internal-cover-id', file_unique_id='internal-cover-uid')]))
+        self.ns['AirportBotApiSender'] = Mock(return_value=SimpleNamespace(send_storyboard_photo=upload))
+        item = {'file_type': 'document', 'file_unique_id': 'uid'}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame.png'
+            path.write_bytes(b'local-frame')
+            generated.set_result(SimpleNamespace(message=None, path=path))
+            result = await self.ns['_prepare_document_storyboard_preview'](message, item)
+        self.assertEqual(result, ('cover-phash', b'cover-jpeg'))
+        self.assertEqual(upload.await_args.kwargs['chat_id'], 10)
+        self.assertEqual(upload.await_args.kwargs['caption'], 'storyboard:cover')
+        self.assertTrue(upload.await_args.kwargs['as_jpeg'])
+        self.assertEqual(item['thumb_file_id'], 'internal-cover-id')
+        message.reply.assert_not_awaited()
+
+    async def test_image_or_document_with_thumbnail_does_not_generate_cover(self):
+        for mime, thumbnail in [('image/png', None), ('video/mp4', object())]:
+            with self.subTest(mime=mime):
+                message = self.message(None)
+                message.document = SimpleNamespace(mime_type=mime, thumbnail=thumbnail)
+                self.assertEqual(await self.ns['_prepare_document_storyboard_preview'](
+                    message, {'file_type': 'document', 'file_unique_id': 'uid'},
+                ), ('', None))
+        self.ns['storyboard_integration'].enqueue_video.assert_not_called()
+
+    async def test_unsupported_or_disabled_storyboard_leaves_preview_empty(self):
+        message = self.message(None)
+        message.document = SimpleNamespace(mime_type='application/pdf', thumbnail=None)
+        self.ns['storyboard_integration'].enqueue_video.return_value = None
+        item = {'file_type': 'document', 'file_unique_id': 'uid'}
+        self.assertEqual(await self.ns['_prepare_document_storyboard_preview'](message, item), ('', None))
+        self.assertNotIn('preview_file_id', item)
+
+    async def test_blacklisted_sender_does_not_schedule_storyboard(self):
+        self.ns["blacklist_store"].is_blocked.return_value = True
+        await self.upload(self.message(None))
+        self.ns["storyboard_integration"].enqueue_video.assert_not_called()
+        self.assertTrue(self.ns["MEDIA_QUEUE"].empty())
 
     async def test_video_upload_item_keeps_duration_for_preview_badge(self):
         message = self.message(None)

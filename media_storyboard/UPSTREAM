@@ -1,0 +1,18 @@
+Source: https://github.com/realjuemie/vthumb-telegram-bot
+Commit: ce20f3528a9d6ad27ce13dad83f6057c9cc49be2
+License: MIT (see LICENSE)
+Vendored paths: app/mtproto_range.py, app/mp4_index.py, app/vthumb.py
+All three files matched this commit byte-for-byte at integration time.
+Vendored source modifications: none.
+Local lifecycle adapter: managed_range.py tracks and cancels active HTTP readers
+before source cache cleanup and records cumulative chunk-read timing.
+It also instruments chunk download operations and reads known index ranges
+in bounded parallel batches, with a combined batch budget check.
+Download timing uses a per-iterator Telethon client view to distinguish sender
+acquisition, lazy initialization, data calls and closing without patching the
+shared client or modifying the installed Telethon source.
+The three vendored source files remain unmodified.
+SHA-256:
+c35657cd43a0764d82aad18d7326039daa1b004e7a859a0bb862efd8079b7066  mtproto_range.py
+7c5cad44def88ac98709e8a5c3a5f491d5b27eacf6efe0996502b25c8d6a49f2  mp4_index.py
+e280e146f948fe8ee28d31af532863ce71135773128a07090ec0b7d2f1f37ead  vthumb.py

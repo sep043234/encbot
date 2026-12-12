@@ -17,6 +17,7 @@ import hashlib
 import hmac
 
 import json
+import logging
 import re
 import asyncio
 import errno
@@ -146,6 +147,8 @@ from config import (
 
 
 from shared_config import SharedConfig
+from airport_storyboard import AirportBotApiSender, StoryboardIntegration, register_storyboard_handler
+from media_storyboard import StoryboardConfig
 SharedConfig.load(True)
 
 
@@ -211,10 +214,34 @@ async def _configure_terminal_channel(bot_name: str) -> None:
 	TERMINAL_CHANNEL_THREAD_ID = int(os.getenv("TERMINAL_CHANNEL_THREAD_ID", terminal_thread_id))
 	if TERMINAL_CHANNEL_ID:
 		chat_lookup_bot = shadow_bot if shadow_bot is not None else bot
-		terminal_chat = await _telegram_call_with_retry(
-			"get terminal linked chat",
-			lambda: chat_lookup_bot.get_chat(chat_id=TERMINAL_CHANNEL_ID),
-		)
+		try:
+			terminal_chat = await _telegram_call_with_retry(
+				"get terminal linked chat",
+				lambda: chat_lookup_bot.get_chat(chat_id=TERMINAL_CHANNEL_ID),
+			)
+		except (TelegramBadRequest, TelegramForbiddenError) as exc:
+			if chat_lookup_bot is bot:
+				raise RuntimeError(
+					f"无法读取航站频道 TERMINAL_CHANNEL_ID={TERMINAL_CHANNEL_ID}，"
+					f"查询机器人=@{bot_name} (id={bot.id})。"
+					"请确认频道 ID 正确，并将机器人加入该频道。"
+				) from exc
+			print(
+				f"⚠️ shadow_bot (id={chat_lookup_bot.id}) 无法读取航站频道 "
+				f"{TERMINAL_CHANNEL_ID}，改用主机器人 @{bot_name} (id={bot.id})。",
+				flush=True,
+			)
+			try:
+				terminal_chat = await _telegram_call_with_retry(
+					"get terminal linked chat with main bot",
+					lambda: bot.get_chat(chat_id=TERMINAL_CHANNEL_ID),
+				)
+			except (TelegramBadRequest, TelegramForbiddenError) as fallback_exc:
+				raise RuntimeError(
+					f"主机器人 @{bot_name} (id={bot.id}) 和 shadow_bot (id={chat_lookup_bot.id}) "
+					f"均无法读取航站频道 TERMINAL_CHANNEL_ID={TERMINAL_CHANNEL_ID}。"
+					"请检查 .env 的频道 ID 覆盖配置，以及机器人是否已加入该频道。"
+				) from fallback_exc
 		lobby_chat_id = int(terminal_chat.linked_chat_id or 0)
 		print(f"航站频道 {TERMINAL_CHANNEL_ID} 关联的讨论群 chat_id={lobby_chat_id}", flush=True)
 		if not lobby_chat_id:
@@ -322,6 +349,11 @@ database_admin_commands = DatabaseAdminCommands(
 	app_now=app_now,
 )
 database_admin_commands.register(dp)
+storyboard_integration = StoryboardIntegration()
+register_storyboard_handler(
+	dp, get_integration=lambda: storyboard_integration,
+	admin_user_ids=ADMIN_USER_IDS, telegram_call=_telegram_call_with_retry,
+)
 
 
 def _cleanup_used_flash_nonces(now: datetime) -> None:
@@ -458,6 +490,7 @@ MAX_USER_PENDING = 15
 PREVIEW_DOWNLOAD_LIMIT = asyncio.Semaphore(4)
 PREVIEW_CACHE_LIMIT = 500
 PREVIEW_STYLE_ORIGINAL = "original-v1"
+PREVIEW_STYLE_IMAGE_DOCUMENT = "image-document-v1"
 PREVIEW_STYLE_VIDEO = "video-play-duration-v1"
 PLAY_ICON_SIZES = (48, 64, 80, 96, 128)
 PREVIEW_CACHE: OrderedDict[tuple[str, str], bytes] = OrderedDict()
@@ -740,6 +773,9 @@ def _extract_preview_info(message: Message, file_type: str, file_id: str) -> dic
 		preview = message.sticker.thumbnail
 	elif file_type == "document" and message.document:
 		preview = message.document.thumbnail
+		if preview is None and (message.document.mime_type or "").lower().startswith("image/"):
+			# Images sent as files can use their original bytes like a photo.
+			preview = message.document
 
 	thumb_file_id = str(
 		getattr(preview, "file_id", "")
@@ -2628,6 +2664,13 @@ def _process_preview_batch(
 			continue
 
 		if not is_video:
+			if cache_key[1] == PREVIEW_STYLE_IMAGE_DOCUMENT:
+				try:
+					_, content = _process_thumbnail(content)
+				except Exception as exc:
+					print(f"[ENCODED_FORWARD] image document preview failed: {type(exc).__name__}", flush=True)
+					processed[cache_key] = (FALLBACK_PREVIEW_BYTES, False)
+					continue
 			processed[cache_key] = (content, True)
 			continue
 
@@ -2685,14 +2728,12 @@ async def _prepare_batch_preview_payloads(
 	*,
 	recipient_chat_id: int | None = None,
 ) -> list[tuple[bytes, str]]:
-	preview_entries: list[tuple[tuple[str, str], str]] = []
+	preview_entries: list[tuple[tuple[str, str], str, bool]] = []
 	download_requests: dict[tuple[str, str], str] = {}
 	job_video_metadata: dict[tuple[str, str], tuple[bool, int]] = {}
 
 	for index, item in enumerate(items):
 		file_type = str(item.get("file_type", ""))
-		if file_type == "document":
-			continue
 		preview_file_id = str(
 			item.get("thumb_file_id", "")
 			or item.get("preview_file_id", "")
@@ -2713,8 +2754,10 @@ async def _prepare_batch_preview_payloads(
 			if is_video
 			else PREVIEW_STYLE_ORIGINAL
 		)
+		if file_type == "document" and preview_file_id == str(item.get("file_id", "")):
+			style = PREVIEW_STYLE_IMAGE_DOCUMENT
 		cache_key = (preview_unique_id, style)
-		preview_entries.append((cache_key, f"preview_{index + 1}.jpg"))
+		preview_entries.append((cache_key, f"preview_{index + 1}.jpg", file_type == "document"))
 		job_video_metadata.setdefault(cache_key, (is_video, duration))
 		if _preview_cache_get(cache_key) is None:
 			download_requests.setdefault(cache_key, preview_file_id)
@@ -2738,9 +2781,11 @@ async def _prepare_batch_preview_payloads(
 			_preview_cache_set(cache_key, content)
 
 	preview_payloads: list[tuple[bytes, str]] = []
-	for cache_key, filename in preview_entries:
+	for cache_key, filename, is_document in preview_entries:
 		content = _preview_cache_get(cache_key)
 		if content is None and cache_key in processed:
+			if is_document and not processed[cache_key][1]:
+				continue
 			content = processed[cache_key][0]
 		if content is not None:
 			preview_payloads.append((content, filename))
@@ -2953,7 +2998,7 @@ async def _forward_encoded_if_whitelisted(
 
 		preview_payloads: list[tuple[bytes, str]] = []
 		if preview_show:
-			preview_entries: list[tuple[tuple[str, str], str]] = []
+			preview_entries: list[tuple[tuple[str, str], str, bool]] = []
 			download_requests: dict[tuple[str, str], str] = {}
 			job_video_metadata: dict[tuple[str, str], tuple[bool, int]] = {}
 			source_items_by_file_id = {
@@ -2964,9 +3009,6 @@ async def _forward_encoded_if_whitelisted(
 
 			for index, parsed_item in enumerate(parsed_items):
 				file_type = str(parsed_item.get("file_type", ""))
-				if file_type == "document":
-					continue
-
 				preview_file_id = ""
 				preview_unique_id = str(parsed_item.get("file_id", index))
 				source_item = source_items_by_file_id.get(
@@ -2982,6 +3024,9 @@ async def _forward_encoded_if_whitelisted(
 						or source_item.get("thumb_file_unique_id", "")
 						or preview_unique_id
 					)
+
+				if file_type == "document" and not preview_file_id:
+					continue
 
 				is_video = file_type == "video"
 				duration = (
@@ -3001,8 +3046,10 @@ async def _forward_encoded_if_whitelisted(
 					if is_video
 					else PREVIEW_STYLE_ORIGINAL
 				)
+				if file_type == "document" and preview_file_id == str((source_item or {}).get("file_id", "")):
+					style = PREVIEW_STYLE_IMAGE_DOCUMENT
 				cache_key = (preview_unique_id, style)
-				preview_entries.append((cache_key, f"preview_{index + 1}.jpg"))
+				preview_entries.append((cache_key, f"preview_{index + 1}.jpg", file_type == "document"))
 				job_video_metadata.setdefault(cache_key, (is_video, duration))
 				if _preview_cache_get(cache_key) is None and preview_file_id:
 					download_requests.setdefault(cache_key, preview_file_id)
@@ -3023,9 +3070,11 @@ async def _forward_encoded_if_whitelisted(
 				if cacheable:
 					_preview_cache_set(cache_key, content)
 
-			for cache_key, filename in preview_entries:
+			for cache_key, filename, is_document in preview_entries:
 				content = _preview_cache_get(cache_key)
 				if content is None:
+					if is_document and not processed[cache_key][1]:
+						continue
 					content = processed[cache_key][0]
 				preview_payloads.append((content, filename))
 
@@ -3060,19 +3109,20 @@ async def _forward_encoded_if_whitelisted(
 				"if_spoiler": if_spoiler,
 			}
 
+			preview_batch_settings2 = preview_batch_settings.copy()
 
 			for channel_config in terminal_channels_dict.values():
 				if not isinstance(channel_config, dict):
 					continue
-
-				preview_batch_settings2 = preview_batch_settings.copy()
 				preview_batch_settings2["chat_id"] = channel_config.get("chat_id")
+				# preview_batch_settings2["chat_id"] = TERMINAL_CHANNEL_ID
+
 				# print(f"Sending preview to secondary channel: {preview_batch_settings2}", flush=True)
 				try:
 					if channel_config.get("title") == terminal_id:
 						published_message = await _send_encoded_preview_message(preview_batch_settings2)
 					else:
-						await _send_encoded_preview_message(preview_batch_settings2)
+						await _send_encoded_金preview_message(preview_batch_settings2)
 				except TelegramRetryAfter:
 					raise
 				except Exception as exc:
@@ -3822,14 +3872,68 @@ async def _finish_upload(
 		UPLOAD_SESSIONS.pop(key, None)
 
 
+async def _prepare_document_storyboard_preview(
+	message: Message,
+	item: dict[str, Any],
+) -> tuple[str, bytes | None]:
+	document = message.document
+	if (item.get("file_type") != "document" or document is None
+		or document.thumbnail is not None
+		or (document.mime_type or "").lower().startswith("image/")):
+		return "", None
+	try:
+		# enqueue_video filters video MIME types/extensions and checks service readiness.
+		task = storyboard_integration.enqueue_video(
+			message, bot=bot, telegram_call=_telegram_call_with_retry,
+			file_unique_id=str(item["file_unique_id"]), first_frame_only=True,
+			receipt_timeout=BACKUP_MAN_REPLY_TIMEOUT_SECONDS,
+		)
+		if task is None:
+			return "", None
+		preview = await asyncio.shield(task)
+		if preview is None:
+			return "", None
+		preview_message = preview.message
+		if preview_message is None:
+			# Upload internally to obtain reusable photo IDs without replying to the user.
+			userbot = storyboard_integration.userbot
+			if userbot is None or not userbot.user_id:
+				return "", None
+			preview_message = await AirportBotApiSender(bot, _telegram_call_with_retry).send_storyboard_photo(
+				bot_id=bot.id, chat_id=userbot.user_id, photo_path=preview.path,
+				caption="storyboard:cover", as_jpeg=True,
+			)
+		if not preview_message.photo:
+			return "", None
+		photo = preview_message.photo[-1]
+		# Reuse local output for pHash/forwarding, avoiding another Telegram download.
+		thumb_phash, thumb_bytes = await asyncio.to_thread(
+			lambda: _process_thumbnail(preview.path.read_bytes()),
+		)
+		item.update(
+			thumb_file_id=photo.file_id, thumb_file_unique_id=photo.file_unique_id,
+			preview_file_id=photo.file_id, preview_unique_id=photo.file_unique_id,
+		)
+		_preview_cache_set((photo.file_unique_id, PREVIEW_STYLE_ORIGINAL), thumb_bytes)
+		return thumb_phash, thumb_bytes
+	except Exception as exc:
+		logging.getLogger(__name__).warning("Document storyboard preview failed: %s", type(exc).__name__)
+		return "", None
+
+
 async def _prepare_queued_media_thumbnail(
 	item: dict[str, Any],
 	forward_task: MediaForwardTask,
 	thumb_file_id: str,
+	*,
+	message: Message | None = None,
 ) -> None:
 	item_key = id(item)
 	try:
-		thumb_phash, thumb_bytes = await _prepare_thumbnail(thumb_file_id)
+		if not thumb_file_id and message is not None and item.get("file_type") == "document":
+			thumb_phash, thumb_bytes = await _prepare_document_storyboard_preview(message, item)
+		else:
+			thumb_phash, thumb_bytes = await _prepare_thumbnail(thumb_file_id)
 		item["thumb_phash"] = thumb_phash
 		_enqueue_media_forward(MediaForwardTask(
 			from_chat_id=forward_task.from_chat_id,
@@ -3903,6 +4007,7 @@ async def _process_queued_media(
 		item,
 		forward_task,
 		str(preview_info.get("thumb_file_id", "")),
+		message=message,
 	))
 	PENDING_THUMBNAIL_TASKS[id(item)] = thumbnail_task
 
@@ -7443,6 +7548,11 @@ async def on_media(message: Message) -> None:
 		await message.reply(f"❌ 无法识别媒体: {exc}")
 		return
 
+	# storyboard_integration.enqueue_video(
+	# 	message, bot=bot, telegram_call=_telegram_call_with_retry, first_frame_only=True,
+	# 	file_unique_id=file_unique_id, receipt_timeout=BACKUP_MAN_REPLY_TIMEOUT_SECONDS,
+	# )
+
 	if await received_media_store.is_accepted(file_unique_id):
 		batch_ids = await received_media_store.get_batch_ids([file_unique_id])
 		batch_id = batch_ids.get(file_unique_id)
@@ -9260,6 +9370,20 @@ async def _update_lobby_description() -> None:
 async def _prepare_airport_groups() -> None:
 	await _check_bot_group_admin_permissions()
 	await _update_lobby_description()
+	if (
+		os.getenv("STORYBOARD_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+		and active_userbot is not None and active_userbot.user_id
+	):
+		await storyboard_integration.start(
+			userbot=active_userbot, stores=database_stores,
+			config=StoryboardConfig(
+				cache_dir=user_expire_db_path.parent / "cache" / "storyboard",
+				range_port=int(os.getenv("STORYBOARD_RANGE_PORT", "8090")),
+				chunk_size=int(os.getenv("STORYBOARD_CHUNK_KIB", "256")) * 1024,
+				index_concurrency=int(os.getenv("STORYBOARD_INDEX_CONCURRENCY", "3")),
+				max_concurrent_jobs=1,
+			),
+		)
 
 
 def _get_stock_bot_settings() -> dict[str, Any]:
@@ -9282,6 +9406,13 @@ def _get_stock_forward_destination() -> str:
 
 async def _on_userbot_message(event) -> None:
 	"""Persist late C receipts even after the request handler has timed out."""
+	# Temporary automatic-storyboard copies are handled by observe_bot_upload.
+	# Keep them out of stock forwarding and received_media backup bookkeeping.
+	if (
+		event.is_private and event.sender_id == bot.id
+		and str(getattr(event.message, "raw_text", "") or "").startswith("storyboard:")
+	):
+		return
 	if userbot_stock_forward_queue is not None:
 		userbot_stock_forward_queue.enqueue(event)
 	if not event.is_private or event.chat_id is None or event.message.media is None:
@@ -9415,6 +9546,7 @@ async def main() -> None:
 				try:
 					await userbot.run_until_shutdown(
 						notify_bot=f"@{bot_name}", on_ready=_prepare_airport_groups,
+						on_disconnect=storyboard_integration.stop,
 					)
 				except Exception:
 					if userbot.account_user_id is None:
@@ -9510,6 +9642,8 @@ async def main() -> None:
 		await reload_config()
 		await dp.start_polling(bot)
 	finally:
+		# Drain storyboard handlers/FFmpeg while the existing Userbot is connected.
+		await storyboard_integration.stop()
 		tasks = [*workers, *ENCODED_SEND_TASKS, *PENDING_THUMBNAIL_TASKS.values(), *(
 			task for task in (
 				forward_worker, maintenance_worker, hot_worker,

@@ -262,7 +262,8 @@ class TelethonUserbot:
         await self.client(functions.channels.EditAdminRequest(chat, bot_peer, rights, rank=""))
 
     async def run(self, notify_bot: str | None = None, *,
-                  on_ready: Callable[[], Awaitable[None]] | None = None) -> None:
+                  on_ready: Callable[[], Awaitable[None]] | None = None,
+                  on_disconnect: Callable[[], Awaitable[None]] | None = None) -> None:
         async def phone():
             return self.phone or await asyncio.to_thread(input, "Userbot phone: ")
 
@@ -295,15 +296,20 @@ class TelethonUserbot:
                     logger.exception("Could not send userbot startup notification to %s", notify_bot)
             await self.client.run_until_disconnected()
         finally:
-            self.user_id = None
-            self._upload_peer = None
-            await self.client.disconnect()
+            try:
+                if on_disconnect is not None:
+                    await on_disconnect()
+            finally:
+                self.user_id = None
+                self._upload_peer = None
+                await self.client.disconnect()
 
     async def run_until_shutdown(self, notify_bot: str, *,
-                                 on_ready: Callable[[], Awaitable[None]] | None = None) -> None:
+                                 on_ready: Callable[[], Awaitable[None]] | None = None,
+                                 on_disconnect: Callable[[], Awaitable[None]] | None = None) -> None:
         while True:
             try:
-                await self.run(notify_bot, on_ready=on_ready)
+                await self.run(notify_bot, on_ready=on_ready, on_disconnect=on_disconnect)
             except OSError:
                 logger.exception("Userbot connection failed")
             await asyncio.sleep(5)
