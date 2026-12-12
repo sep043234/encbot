@@ -3122,7 +3122,7 @@ async def _forward_encoded_if_whitelisted(
 					if channel_config.get("title") == terminal_id:
 						published_message = await _send_encoded_preview_message(preview_batch_settings2)
 					else:
-						await _send_encoded_金preview_message(preview_batch_settings2)
+						await _send_encoded_preview_message(preview_batch_settings2)
 				except TelegramRetryAfter:
 					raise
 				except Exception as exc:
